@@ -1,0 +1,120 @@
+# ISAC — joint radar/comms on the FMCW chirp
+
+Status, 2026-12-08: **planned, not implemented.** Simulator-first; the hardware
+path (I4) gets its own detailed plan once I0–I3 prove the math.
+
+## Idea
+
+Embed data in the FMCW burst by giving each chirp a phase symbol
+`s_m = exp(j*phi_m)` on the Pluto baseband tone (option 2 of the three we
+discussed: time-division and OFDM radar were the others). The ADF4159 still
+sweeps the LO, so range resolution is unchanged.
+
+- **Radar** knows the symbols it sent. After dechirp, chirp `m` of every echo
+  carries `s_m`; multiplying slow-time by `conj(s_m)` before the Doppler FFT
+  ("symbol strip") gives back today's range-Doppler map exactly.
+- **Comms** reads `phi_m` from the phase of one range bin across chirps. On a
+  single kit that bin is the direct TX-horn -> array path, and steering the
+  beam at the horn raises SNR — the ISAC demo.
+- **Rate** is one symbol per chirp: `(num_chirps - P) * bits_per_symbol`
+  per burst, P = preamble length. About 2–4 kbps at current PRIs. Teaching
+  demo, not throughput.
+
+Echo delay (≈200 ns at 30 m) is tiny against the ramp (hundreds of µs), so a
+symbol boundary corrupts a negligible slice of each chirp. The sim ignores it;
+I4 must confirm it on the bench.
+
+## Physics in the simulator
+
+`SimSDR._synthesize_fmcw` already builds `chirps[m, n]` with a slow-time
+Doppler term. ISAC is one more slow-time factor:
+
+```
+chirps[m, :] *= s[(m + offset) % num_chirps]
+```
+
+`offset` models the unknown alignment between the TX cyclic buffer and the
+TDD chirp boundaries (the real hardware risk, see I4). The scene path
+(`_synthesize_fmcw_scene`) gets the same factor. The direct-path leakage
+target is what the comms decoder reads.
+
+## Phases
+
+### I0 — DSP module (`phaser_isac.py`, root)
+
+Pure functions, no hardware, no sim. Root because the backend imports it by
+bare name; add it to `BACKEND_FILES` in `install.sh`.
+
+- `symbols(bits, mod)` / `bits_from_symbols(...)`: BPSK, QPSK, DBPSK.
+- `burst_phases(payload, num_chirps, mod, preamble)`: the `s_m` vector; the
+  first P chirps are a known preamble (Barker-13 phases, so an offset is
+  detectable, which a single pilot chirp is not).
+- `find_offset(slow_time, preamble)`: circular correlation across slow time.
+- `strip(matrix, s, offset)`: the radar-side `conj(s_m)` multiply.
+- `decode(matrix, range_bin, s_ref, offset)` -> symbols, EVM, BER.
+
+Tests (`tests/test_isac_dsp.py`): round-trip bits at high SNR (BER 0);
+EVM tracks injected noise; `find_offset` recovers every offset; stripping
+with the right offset reproduces the plain range-Doppler map within float
+tolerance; a wrong offset visibly smears Doppler (the failure we must be able
+to see).
+
+### I1 — Simulator
+
+- `SimSDR.set_fmcw_mode(..., isac=...)` stores the phase vector and offset.
+- Apply `s_m` in both FMCW synthesis paths.
+- Constants that move go through `tools/gen_sim_constants.py`.
+
+Tests (`tests/test_isac_sim.py`): a static target's range-Doppler with ISAC
+on + strip equals ISAC off; the leakage bin decodes the payload; a random
+offset is found and corrected.
+
+### I2 — Backend, `--sim` only
+
+- FMCW params gain `isac` (off/BPSK/QPSK/DBPSK), `isac_payload` (text, or a
+  counter for BER), `isac_bin` (auto = strongest near-zero bin).
+- These rebuild the TX buffer, so they are **not** `_FMCW_WRITE_KEYS`; they
+  re-enter FMCW mode like the other plan-changing keys.
+- Frame processing: `find_offset` -> `strip` -> existing `range_doppler_map`;
+  comms decode in parallel. Frame payload adds `isac: {constellation, evm_db,
+  ber, offset, decoded_text}` (constellation decimated to keep frames small).
+- Existing tests in `test_fmcw_radar_headless.py` must pass untouched with
+  ISAC off.
+
+### I3 — Frontend + JS mirror
+
+- Mirror I0/I1 in `frontend-radar/src/sim/` (the radar simulator, not
+  `frontend/src/sim/`).
+- Add ISAC cases to `CASES` and `SCENE_CASES` in
+  `tests/test_radar_sim_parity.py`: each modulation, a nonzero offset, ISAC
+  off. A knob without a case is untested on the JS side.
+- `frontend-radar/` panel: modulation select, payload box, constellation
+  plot, EVM/BER/offset readouts, decoded text. Plotly, vendored as today.
+
+### I4 — Hardware (separate plan before code)
+
+Today `enter_fmcw_mode` loops one short tone (`tx_cyclic_buffer = True`), and
+TDD gates it into chirps. ISAC needs the cyclic buffer to hold the whole
+burst, `num_chirps * frame_samples` samples, with the symbol phases on each
+chirp's segment. Questions to answer on the bench:
+
+1. Largest cyclic TX buffer the Pluto (fw v0.39) accepts at our sample rates.
+2. Is `PRI * fs` an integer at every preset? If not, the buffer drifts against
+   TDD and the offset walks across bursts.
+3. Is the buffer-to-TDD offset stable per session (calibrate once) or per
+   burst (preamble every burst, as planned)?
+4. Do symbol transitions during the TDD off-time leak into the next chirp?
+
+## Out of scope for now
+
+- Second Pluto as a narrowband comms receiver (it would see a short pulse
+  per chirp as the sweep crosses its band; phase of that pulse = symbol).
+- Coding/FEC, framing beyond one payload per burst, throughput tuning.
+
+## Decisions needed
+
+1. Default modulation: DBPSK (no phase reference needed, most robust) or
+   QPSK (2× rate)?
+2. Payload: free text, or a PRBS/counter so BER is measurable?
+3. Preamble: Barker-13 (13 chirps of overhead) acceptable at 64–256 chirps?
+4. UI home: `frontend-radar/` only, or a mode in the main dashboard too?
