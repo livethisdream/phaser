@@ -1,7 +1,10 @@
 # ISAC — joint radar/comms on the FMCW chirp
 
-Status, 2026-12-08: **planned, not implemented.** Simulator-first; the hardware
-path (I4) gets its own detailed plan once I0–I3 prove the math.
+Status, 2026-12-08:
+- **Decisions made** (see *Decisions* at the end).
+- **I0 is done**: `phaser_isac.py`, `tests/test_isac_dsp.py`.
+- I1–I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
+  prove the math.
 
 ## Idea
 
@@ -43,7 +46,8 @@ target is what the comms decoder reads.
 ### I0 — DSP module (`phaser_isac.py`, root)
 
 Pure functions, no hardware, no sim. Root because the backend imports it by
-bare name; add it to `BACKEND_FILES` in `install.sh`.
+bare name; it joins `BACKEND_FILES` in `install.sh` in I2, when the backend
+first imports it.
 
 - `symbols(bits, mod)` / `bits_from_symbols(...)`: BPSK, QPSK, DBPSK.
 - `burst_phases(payload, num_chirps, mod, preamble)`: the `s_m` vector; the
@@ -111,10 +115,25 @@ chirp's segment. Questions to answer on the bench:
   per chirp as the sweep crosses its band; phase of that pulse = symbol).
 - Coding/FEC, framing beyond one payload per burst, throughput tuning.
 
-## Decisions needed
+## I0 findings
 
-1. Default modulation: DBPSK (no phase reference needed, most robust) or
-   QPSK (2× rate)?
-2. Payload: free text, or a PRBS/counter so BER is measurable?
-3. Preamble: Barker-13 (13 chirps of overhead) acceptable at 64–256 chirps?
-4. UI home: `frontend-radar/` only, or a mode in the main dashboard too?
+- **The burst wrap.** Received chirps 0..N-1 are adjacent in time, but the
+  transmitted sequence wraps somewhere inside them, so one sequence pair has
+  no measured differential. Decoding in received order and anchoring the
+  sign on the preamble recovers that bit too. Derotating Doppler across the
+  whole burst instead accumulates the rotation estimate's error over ~N
+  chirps and gets it wrong (`test_wrap_bit_decoded_under_noise`).
+- **Preamble-only lock is unreliable at 256 chirps.** 12 differential
+  Barker pairs false-lock on a PRBS-9 stretch, at a peak ratio (~1.02) that
+  true locks also reach. Fine at 64 and 128. The radar side correlates
+  against the whole known burst and always locks, and on one kit the comms
+  decoder reuses that offset. A separate receiver (out of scope) needs a
+  longer preamble or a scrambled payload. Pinned as a strict xfail.
+
+## Decisions
+
+Made 2026-12-08:
+1. **Modulation:** DBPSK first; QPSK later.
+2. **Payload:** PRBS-9 known sequence, so BER is measurable; free text later.
+3. **Preamble:** Barker-13.
+4. **UI home:** wherever it fits; planned as `frontend-radar/` (I3).
