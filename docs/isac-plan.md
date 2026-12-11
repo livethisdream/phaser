@@ -1,14 +1,14 @@
 # ISAC — joint radar/comms on the FMCW chirp
 
-Status, 2026-12-08:
+Status, 2026-12-11:
 - **Decisions made** (see *Decisions* at the end).
 - **I0 is done**: `phaser_isac.py`, `tests/test_isac_dsp.py`.
 - **I1 is done**: `SimSDR.set_isac()`, `tests/test_isac_sim.py`.
 - **I2 is done**: `phaser_headless.py` (`isac`, `isac_range`), `tests/test_isac_headless.py`.
 - **I3 is done**: `frontend-radar/src/sim/isac.js`, `frontend-radar/src/isac-panel.js`,
   parity cases; kept out of the GitHub Pages build.
-- I4 (hardware) next; the hardware path (I4) gets its own detailed plan once I0–I3
-  prove the math.
+- **I4 (hardware) is planned** in `docs/isac-i4-plan.md`: bench measurements
+  first, then code by what they find.
 
 ## Idea
 
@@ -121,6 +121,9 @@ offset is found and corrected.
   `?sim=1` on the Pi keep them.
 
 ### I4 — Hardware (separate plan before code)
+
+**Planned in `docs/isac-i4-plan.md`** (bench measurements first, then code by
+what they find). The questions below are its starting point.
 
 Today `enter_fmcw_mode` loops one short tone (`tx_cyclic_buffer = True`), and
 TDD gates it into chirps. ISAC needs the cyclic buffer to hold the whole
