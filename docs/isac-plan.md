@@ -4,7 +4,8 @@ Status, 2026-12-08:
 - **Decisions made** (see *Decisions* at the end).
 - **I0 is done**: `phaser_isac.py`, `tests/test_isac_dsp.py`.
 - **I1 is done**: `SimSDR.set_isac()`, `tests/test_isac_sim.py`.
-- I2–I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
+- **I2 is done**: `phaser_headless.py` (`isac`, `isac_range`), `tests/test_isac_headless.py`.
+- I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
   prove the math.
 
 ## Idea
@@ -78,13 +79,20 @@ offset is found and corrected.
 
 ### I2 — Backend, `--sim` only
 
-- FMCW params gain `isac` (off/BPSK/QPSK/DBPSK), `isac_payload` (text, or a
-  counter for BER), `isac_bin` (auto = strongest near-zero bin).
+- FMCW params gain `isac` (`off` or `dbpsk`) and `isac_range` (m; unset =
+  the strongest range bin, on one kit the Tx->Rx direct path). The payload
+  is PRBS-9 for now; free text comes with QPSK later.
+- **Simulator only.** On a kit `isac` is refused before any hardware is
+  touched, until I4 gives it a Tx path; so are single-chirp presets.
+- Each enter puts the symbols at a random offset in the sim, as nothing
+  locks the kit's Tx buffer to the chirps; the frame must find it.
 - These rebuild the TX buffer, so they are **not** `_FMCW_WRITE_KEYS`; they
-  re-enter FMCW mode like the other plan-changing keys.
+  re-enter FMCW mode like the other plan-changing keys. `isac_range` is a
+  live key.
 - Frame processing: `find_offset` -> `strip` -> existing `range_doppler_map`;
-  comms decode in parallel. Frame payload adds `isac: {constellation, evm_db,
-  ber, offset, decoded_text}` (constellation decimated to keep frames small).
+  comms decode in parallel. Frame payload adds `isac: {mod, range, offset,
+  lock_ratio, bits_per_burst, rate_bps, ber, bit_errors, evm_db, rotation,
+  constellation}` (constellation thinned to at most 128 points).
 - Existing tests in `test_fmcw_radar_headless.py` must pass untouched with
   ISAC off.
 
@@ -95,8 +103,13 @@ offset is found and corrected.
 - Add ISAC cases to `CASES` and `SCENE_CASES` in
   `tests/test_radar_sim_parity.py`: each modulation, a nonzero offset, ISAC
   off. A knob without a case is untested on the JS side.
-- `frontend-radar/` panel: modulation select, payload box, constellation
-  plot, EVM/BER/offset readouts, decoded text. Plotly, vendored as today.
+- `frontend-radar/` panel: modulation select, constellation plot,
+  EVM/BER/offset readouts. Plotly, vendored as today.
+- **Not on the public website** (decided 2026-12-11). The Pages demo builds
+  `frontend-radar/` too (`deploy-pages.yml`, as `radar/`), so the ISAC panel
+  and its controls must stay out of the `VITE_TRANSPORT=sim` Pages build,
+  with a check in that workflow that fails if they appear. The Pi build and
+  `?sim=1` on the Pi keep them.
 
 ### I4 — Hardware (separate plan before code)
 
