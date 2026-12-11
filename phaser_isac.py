@@ -207,6 +207,35 @@ def ber(rx_bits, tx_bits):
     return float(np.mean(rx_bits != tx_bits)) if len(tx_bits) else 0.0
 
 
+def tx_burst_buffer(symbols, seg_len, tone_freq, fs, scale=1.0, change_at=0):
+    """The Tx cyclic buffer that puts symbols[k] on chirp k (docs/isac-i4-plan.md, I4.1).
+
+    L = len(symbols) * seg_len samples of a phase-continuous tone at
+    tone_freq, segment k multiplied by symbols[k]. Segment boundaries sit at
+    k*seg_len + change_at, so a bench that finds the burst start can put the
+    symbol changes in the guard time instead of the chirp. The tone itself
+    runs on across boundaries: the only phase step there is the symbol's.
+
+    seg_len must be the PRI in whole samples, and the tone a whole number of
+    cycles per segment, or the buffer adds steps of its own; chirp_plan's
+    `isac` option arranges both.
+    """
+    s = np.asarray(symbols, dtype=complex)
+    n_seg, p = len(s), int(seg_len)
+    if n_seg < 1 or p < 1:
+        raise ValueError("need at least one symbol and one sample per segment")
+    if not np.allclose(np.abs(s), 1.0):
+        raise ValueError("ISAC symbols must be unit magnitude")
+    cycles = float(tone_freq) * p / float(fs)
+    if abs(cycles - round(cycles)) > 1e-6:
+        raise ValueError(f"{tone_freq:g} Hz is {cycles:.6g} cycles per {p}-sample PRI; "
+                         "it must be whole")
+    n = np.arange(n_seg * p)
+    tone = np.exp(2j * np.pi * float(tone_freq) / float(fs) * n)
+    seg = ((n - int(change_at)) // p) % n_seg
+    return float(scale) * tone * s[seg]
+
+
 def _check_mod(mod):
     if mod not in MODULATIONS:
         raise ValueError(f"modulation {mod!r} not in {MODULATIONS}")

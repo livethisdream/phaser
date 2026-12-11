@@ -105,9 +105,32 @@ def test_unknown_modulation_is_refused():
 def test_a_kit_refuses_isac_until_its_tx_path_exists():
     h = _headless()
     h.sim_mode = False
-    with pytest.raises(RuntimeError, match="simulator only"):
+    h.fmcw_capability = {**h.fmcw_capability, "isac": False,
+                         "isac_reason": "ISAC is not yet bench-verified on a kit"}
+    with pytest.raises(RuntimeError, match="bench-verified"):
         h._isac_for({"isac": "dbpsk"}, True, 256)
     assert h._isac_for({"isac": "off"}, True, 256) is None
+    assert "isac_modes" not in h.get_fmcw_radar_state()["data"]
+
+
+def test_a_bench_verified_kit_offers_isac():
+    h = _headless()
+    h.sim_mode = False
+    h.fmcw_capability = {**h.fmcw_capability, "isac": True, "isac_reason": ""}
+    assert len(h._isac_for({"isac": "dbpsk"}, True, 256)["symbols"]) == 256
+    assert h.get_fmcw_radar_state()["data"]["isac_modes"] == ["off", "dbpsk"]
+
+
+def test_long_isac_burst_over_the_kit_limit_is_refused_untouched(monkeypatch):
+    import phaser_fmcw_radar as fm
+    h = _headless()
+    _start(h, preset="micro_doppler", isac="dbpsk")
+    plan = h.fmcw_plan
+    monkeypatch.setattr(fm, "ISAC_TX_MAX_SAMPLES", 300 * plan["frame_samples"])
+    h.sim_mode = False
+    with pytest.raises(RuntimeError, match="Tx buffer"):
+        h._capture_long_burst(512, False)
+    assert h.fmcw_plan is plan and h.mode == "fmcw_radar"
 
 
 def test_long_burst_capture_rebuilds_symbols_and_puts_them_back():

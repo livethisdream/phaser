@@ -146,6 +146,8 @@ def probe_fmcw(adi_module, sdr_ctx, rpi_ctx, sim=False):
             "source": "sim",
             "reason": "",
             "checks": [],
+            "isac": True,
+            "isac_reason": "",
         }
 
     def pyadi_tddn():
@@ -225,13 +227,45 @@ def probe_fmcw(adi_module, sdr_ctx, rpi_ctx, sim=False):
         if free_running:
             reason += "; range lab only (free-running ramp, no range-Doppler)"
 
+    isac_ok, isac_reason = isac_capability(synced)
     return {
         "available": synced or free_running,
         "ramp": RAMP_SYNCED if synced else (RAMP_FREE_RUNNING if free_running else None),
         "source": "hardware",
         "reason": reason,
         "checks": checks,
+        "isac": isac_ok,
+        "isac_reason": isac_reason,
     }
+
+
+def isac_capability(synced):
+    """Whether a kit may run ISAC, and if not, why. Not one of probe_fmcw's
+    checks: a kit without it still runs every FMCW preset."""
+    if not synced:
+        return False, "ISAC needs the synced ramp"
+    if ISAC_HW_BRANCH is None or ISAC_TX_MAX_SAMPLES is None:
+        return False, ("ISAC is not yet bench-verified on a kit "
+                       "(tools/isac_probe.py, docs/isac-i4-plan.md I4.0)")
+    return True, ""
+
+
+def isac_tx_buffer(plan, cfg, isac):
+    """The Tx buffer for an ISAC burst, checked against what the kit takes.
+
+    `isac` is the backend's dict: "symbols" (one per chirp) and optionally
+    "change_at" (where in the PRI the symbol changes go, from the bench).
+    """
+    from phaser_isac import tx_burst_buffer
+    n, p = int(plan["num_chirps"]), int(plan["frame_samples"])
+    if len(isac["symbols"]) != n:
+        raise ValueError(f"{len(isac['symbols'])} ISAC symbols for a {n}-chirp burst")
+    if ISAC_TX_MAX_SAMPLES is not None and n * p > ISAC_TX_MAX_SAMPLES:
+        raise ValueError(f"an ISAC burst of {n} chirps x {p} samples needs a "
+                         f"{n * p}-sample Tx buffer; this kit takes {ISAC_TX_MAX_SAMPLES}")
+    return tx_burst_buffer(isac["symbols"], p, float(cfg["signal_freq"]),
+                           plan["sample_rate"], scale=TX_TONE_SCALE,
+                           change_at=int(isac.get("change_at", 0)))
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +283,15 @@ TX_TONE_SAMPLES = 2 ** 18
 TX_TONE_SCALE = 0.9 * 2 ** 14
 TX_OFF_DB = -88
 TDD_CHANNELS = 3
+
+# ISAC on a kit (docs/isac-i4-plan.md). Both stay None until the I4.0 bench
+# probe (tools/isac_probe.py) has run on a kit and its findings are in the
+# plan: which branch the Tx DMA behaves as (A, B or C), and the largest
+# cyclic Tx buffer, in samples per channel, that loaded and transmitted.
+# While either is None, probe_fmcw reports ISAC unavailable on hardware and
+# enter_fmcw_mode refuses an ISAC burst.
+ISAC_HW_BRANCH = None
+ISAC_TX_MAX_SAMPLES = None
 
 # Steps enter_fmcw_mode records in saved["landed"], each one BEFORE it starts,
 # so a step that failed halfway is still undone.
@@ -368,7 +411,7 @@ def arm_rx(sdr):
 
 
 def enter_fmcw_mode(sdr, params, saved, hw, array=None, ramp_mode=RAMP_SYNCED,
-                    phase_cal=None):
+                    phase_cal=None, isac=None, isac_hw=None):
     """Program the ramp, sync the capture to it, and start the Tx tone.
 
     Args:
@@ -381,6 +424,11 @@ def enter_fmcw_mode(sdr, params, saved, hw, array=None, ramp_mode=RAMP_SYNCED,
         array: ADAR1000 array, for the taper and boresight phases. Optional.
         ramp_mode: RAMP_SYNCED, or RAMP_FREE_RUNNING when the probe found no TDD
         phase_cal: per-element phase calibration, degrees, for boresight
+        isac: None, or {"symbols": one per chirp, "change_at": optional}.
+            The plan is made with chirp_plan(isac=True) and step 6 loads
+            the N*P-sample symbol buffer instead of the tone
+            (docs/isac-i4-plan.md, I4.1).
+        isac_hw: override isac_capability() (tests, and the simulator)
 
     Returns:
         (cfg, plan). `plan` is built from the ramp time the ADF4159 read back.
@@ -393,6 +441,10 @@ def enter_fmcw_mode(sdr, params, saved, hw, array=None, ramp_mode=RAMP_SYNCED,
 
     cfg = fmcw_config(params)
     synced = ramp_mode == RAMP_SYNCED
+    if isac is not None:
+        ok, why = isac_capability(synced) if isac_hw is None else (bool(isac_hw), "refused")
+        if not ok:
+            raise RuntimeError(why)
     if synced and (hw.tdd is None or hw.pluto_pins is None):
         raise RuntimeError("synced FMCW needs the Pluto TDD and GPIO handles")
     if hw.phaser_gpios is None and synced:
@@ -432,7 +484,13 @@ def enter_fmcw_mode(sdr, params, saved, hw, array=None, ramp_mode=RAMP_SYNCED,
     for attr, value in ramp_registers(cfg, ramp_mode):
         setattr(hw.synth, attr, value)
     actual_us = int(hw.synth.freq_dev_time)
-    plan = chirp_plan(cfg, ramp_mode, actual_us, on_ms=0.0)
+    plan = chirp_plan(cfg, ramp_mode, actual_us, on_ms=0.0, isac=isac is not None)
+    if isac is not None:
+        if plan["isac_guard_nudged_ms"] > 0:
+            print(f"[FMCW] ISAC: guard +{plan['isac_guard_nudged_ms'] * 1e3:.1f} us so the "
+                  f"PRI is {plan['frame_samples']} whole samples and tone cycles")
+        # Built before any TDD or Tx change, so a refusal here leaves less to undo.
+        isac_iq = isac_tx_buffer(plan, cfg, isac)
     if synced and abs(plan["chirp_phase_step_deg"]) > 0.01:
         print(f"[FMCW] Warning: {plan['tone_cycles_per_pri']:.4f} tone cycles per PRI; "
               f"stationary returns will walk {plan['chirp_phase_step_deg']:+.2f} deg a chirp")
@@ -480,13 +538,17 @@ def enter_fmcw_mode(sdr, params, saved, hw, array=None, ramp_mode=RAMP_SYNCED,
         sdr.tx_destroy_buffer()
     except Exception:
         pass
-    tone_freq = float(cfg["signal_freq"])
-    tone_n = coherent_tone_length(fs, tone_freq, TX_TONE_SAMPLES)
-    if tone_n is None:
-        tone_n = TX_TONE_SAMPLES
-        print(f"[FMCW] Warning: no whole-period length for {tone_freq:g} Hz at {fs} S/s; "
-              "the tone will be snapped to a bin and the chirps will not be coherent")
-    iq = build_iq_tone(fs, tone_n, tone_freq, scale=TX_TONE_SCALE)
+    if isac is not None:
+        iq = isac_iq
+        print(f"[FMCW] ISAC: Tx buffer {len(iq)} samples, one symbol per chirp")
+    else:
+        tone_freq = float(cfg["signal_freq"])
+        tone_n = coherent_tone_length(fs, tone_freq, TX_TONE_SAMPLES)
+        if tone_n is None:
+            tone_n = TX_TONE_SAMPLES
+            print(f"[FMCW] Warning: no whole-period length for {tone_freq:g} Hz at {fs} S/s; "
+                  "the tone will be snapped to a bin and the chirps will not be coherent")
+        iq = build_iq_tone(fs, tone_n, tone_freq, scale=TX_TONE_SCALE)
     sdr.tx(_tx_payload(sdr, iq))
 
     # 7. Throw away the first frame. A buffer filled before the ramp and the
