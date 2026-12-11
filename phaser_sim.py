@@ -27,6 +27,8 @@ import numpy as np
 
 from ADAR_pyadi_functions import RX_GAIN_AMPLITUDE
 
+_UNSET = object()
+
 
 class _StubGPIOs:
     """Swallows attribute writes (gpio_vctrl_1 = 1, gpio_tx_sw = 0, ...)."""
@@ -386,6 +388,9 @@ class SimSDR:
             "signal_freq": 100_000.0,
             "output_freq": 12.2e9,
         }
+        # ISAC (docs/isac-plan.md): one phase symbol per chirp, or None.
+        self._isac_symbols = None
+        self._isac_offset = 0
 
         # Tx buffer bookkeeping, so enter_cw_mode's tx()/tx_destroy_buffer()
         # calls have something to land on.
@@ -448,9 +453,18 @@ class SimSDR:
         TDD delivers them; without one they are back to back, as before.
         The plan's ramp time, PRI and chirp count override the params, since
         the plan is built from what the (stub) ADF4159 read back.
+
+        `isac` is set_isac()'s keywords as a dict, or None to turn it off;
+        omitted, ISAC stays as it was.
         """
         targets = params.pop("targets", None)
         plan = params.pop("plan", None)
+        isac = params.pop("isac", _UNSET)
+        if isac is not _UNSET:
+            if isac:
+                self.set_isac(**isac)
+            else:
+                self.set_isac(None)
         scene = params.pop("scene", None)
         if scene is not None:
             self.set_fmcw_scene(scene)
@@ -474,6 +488,35 @@ class SimSDR:
         self._fmcw_enable = bool(enable)
         if self._fmcw_enable:
             self._cw_enable = False
+
+    def set_isac(self, symbols, offset=0):
+        """Put symbols[(m + offset) % N] on received chirp m, or None for off.
+
+        `symbols` is phaser_isac.burst_symbols(); `offset` stands in for the
+        unknown alignment of the Pluto's cyclic Tx buffer against the TDD
+        chirps (docs/isac-plan.md, I4). The symbol rides the Tx baseband, so
+        every echo of chirp m carries it -- leakage, clutter and targets alike.
+        Echo delay is ignored: it is ~1e-3 of a ramp at the ranges simulated.
+        """
+        if symbols is None:
+            self._isac_symbols = None
+            self._isac_offset = 0
+            return
+        s = np.asarray(symbols, dtype=complex)
+        if s.ndim != 1 or len(s) < 1:
+            raise ValueError("ISAC symbols must be a non-empty 1D sequence")
+        self._isac_symbols = s
+        self._isac_offset = int(offset)
+
+    def _isac_slow(self, num_chirps):
+        """The per-chirp symbol column for this burst, or None when off."""
+        s = self._isac_symbols
+        if s is None:
+            return None
+        if len(s) != num_chirps:
+            raise ValueError(f"ISAC has {len(s)} symbols for a {num_chirps}-chirp burst; "
+                             "rebuild them when num_chirps changes")
+        return s[(np.arange(num_chirps) + self._isac_offset) % num_chirps]
 
     def set_fmcw_scene(self, name):
         """Pick a live scene from FMCW_SCENES ("static" is the original)."""
@@ -556,9 +599,11 @@ class SimSDR:
             np.zeros(n_total, dtype=np.complex64),
         ]
 
+        isac = self._isac_slow(num_chirps)
+
         if self._fmcw_scene != "static":
             self._synthesize_fmcw_scene(chan_sub, slot, ramp_n, num_chirps, n_total, fs,
-                                        slope, f_c, wavelength)
+                                        slope, f_c, wavelength, isac)
             return chan_sub
 
         for target_range, velocity, angle_deg, amplitude in self._fmcw_targets:
@@ -569,6 +614,8 @@ class SimSDR:
             slow_phase = 2 * np.pi * f_doppler * m_idx * float(cfg["pri"])
 
             chirps = np.exp(1j * (fast_phase[None, :] + slow_phase[:, None]))
+            if isac is not None:
+                chirps = chirps * isac[:, None]
             if ramp_n < slot:
                 slotted = np.zeros((num_chirps, slot), dtype=complex)
                 slotted[:, :ramp_n] = chirps
@@ -587,7 +634,7 @@ class SimSDR:
         return chan_sub
 
     def _synthesize_fmcw_scene(self, chan_sub, slot, ramp_n, num_chirps, n_total, fs,
-                               slope, f_c, wavelength):
+                               slope, f_c, wavelength, isac=None):
         """A live scene (scene_scatterers), chirp by chirp at absolute time.
 
         fmcw_sim._add_scatterer's beat: for a scatterer at range r(t),
@@ -611,6 +658,8 @@ class SimSDR:
             phase = (2 * np.pi * (f_if + 2 * slope * r / SCENE_C) * t_fast[None, :]
                      - 4 * np.pi * r * f_c / SCENE_C + phase0)
             chirps = (amp * np.exp(1j * phase)) / 8.0     # /8: the 8-element rect sum
+            if isac is not None:
+                chirps = chirps * isac[:, None]
             wave = np.zeros(n_total, dtype=np.complex64)
             for m in range(num_chirps):
                 start = m * slot

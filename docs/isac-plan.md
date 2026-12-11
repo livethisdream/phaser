@@ -3,7 +3,8 @@
 Status, 2026-12-08:
 - **Decisions made** (see *Decisions* at the end).
 - **I0 is done**: `phaser_isac.py`, `tests/test_isac_dsp.py`.
-- I1–I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
+- **I1 is done**: `SimSDR.set_isac()`, `tests/test_isac_sim.py`.
+- I2–I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
   prove the math.
 
 ## Idea
@@ -65,7 +66,9 @@ to see).
 
 ### I1 — Simulator
 
-- `SimSDR.set_fmcw_mode(..., isac=...)` stores the phase vector and offset.
+- `SimSDR.set_isac(symbols, offset)`, or `set_fmcw_mode(..., isac={...})`,
+  stores the phase vector and offset; a symbol count that no longer matches
+  `num_chirps` is refused at synthesis rather than silently wrapped.
 - Apply `s_m` in both FMCW synthesis paths.
 - Constants that move go through `tools/gen_sim_constants.py`.
 
