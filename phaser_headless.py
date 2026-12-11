@@ -61,6 +61,7 @@ from SDR_functions import load_channel_cal
 import phaser_cw_radar  # CW Doppler radar helpers (additive; sweep path unchanged)
 import phaser_radar_dsp  # pure radar DSP/config; importable without pyadi-iio
 import phaser_fmcw_radar  # FMCW radar helpers (C0: capability probe only)
+import phaser_isac  # joint radar/comms on the chirp (docs/isac-plan.md)
 from phaser_ctf import CtfMode, peak_angle_centroid  # GRCon26 CTF mode (additive)
 
 
@@ -128,6 +129,9 @@ MVDR_LOOK_MIN_COHERENCE = 0.9
 # has no backpressure -- so there it rides along at most this often.
 HOLD_FFT_INTERVAL_S = 0.2
 
+# ISAC constellation points per frame, at most: enough to see the clusters.
+ISAC_CONSTELLATION_POINTS = 128
+
 
 class PhaserHeadless:
     def __init__(self, pub_port=5555, rep_port=5556, ws_port=8765, http_port=8080,
@@ -158,6 +162,7 @@ class PhaserHeadless:
         self.fmcw_plan = None               # chirp_plan from the read-back ramp
         self.fmcw_saved = {}                # what exit_fmcw_mode has to undo
         self.fmcw_hw = None                 # FmcwHardware while running
+        self.fmcw_isac = None               # ISAC burst payload while running
 
         # Serializes mode transitions, and is held for each radar frame so a
         # transition cannot tear the hardware down under a capture. Reentrant
@@ -1172,7 +1177,7 @@ class PhaserHeadless:
     _FMCW_LIVE_KEYS = frozenset({
         "mti", "fft_window", "range_max", "vel_max", "zero_range_freq", "peak_exclude", "peak_min",
         "peak_snr_db", "clutter_margin_db", "spectrogram_range",
-        "scene", "scene_noise",
+        "scene", "scene_noise", "isac_range",
         "cfar", "cfar_guard", "cfar_ref", "cfar_bias_db",
     })
     # Params written straight to the hardware while running, as CW does.
@@ -1219,6 +1224,9 @@ class PhaserHeadless:
                 f"preset {preset!r} uses {int(cfg['num_chirps'])} chirps; range-Doppler "
                 f"needs chirp sync, which this kit lacks ({cap.get('reason')})")
 
+        # Checked before any hardware is touched, so a refusal leaves it alone.
+        isac = self._isac_for(cfg, synced, int(cfg["num_chirps"]))
+
         self.fmcw_saved = {}
         if self.sim_mode:
             import phaser_sim
@@ -1232,6 +1240,9 @@ class PhaserHeadless:
             array=self.array, ramp_mode=ramp_mode,
             phase_cal=getattr(self, "phase_cal", None))
         self.fmcw_preset = preset
+        if isac and len(isac["symbols"]) != int(self.fmcw_plan["num_chirps"]):
+            isac = self._isac_for(cfg, synced, int(self.fmcw_plan["num_chirps"]))
+        self.fmcw_isac = isac
         self._sim_set_fmcw(True)
         plan = self.fmcw_plan
         print(f"[FMCW] {preset}: {plan['ramp_mode']}, {plan['num_chirps']} chirp(s), "
@@ -1258,7 +1269,32 @@ class PhaserHeadless:
             self.fmcw_saved = {}
             self.fmcw_cfg = None
             self.fmcw_plan = None
+            self.fmcw_isac = None
             self._sim_set_fmcw(False)
+
+    def _isac_for(self, cfg, synced, n):
+        """The burst's ISAC payload for this config, or None when it is off.
+
+        Simulator only until docs/isac-plan.md I4: on a kit the Tx buffer is
+        still the one-tone loop, and claiming ISAC there would decode noise.
+        A long-burst capture re-enters with more chirps; the symbols are
+        rebuilt for its count, so they always match the burst.
+        """
+        mod = cfg.get("isac") or "off"
+        if mod == "off":
+            return None
+        if mod not in phaser_isac.MODULATIONS:
+            raise RuntimeError(f"unknown ISAC modulation {mod!r}; expected off or "
+                               f"one of {phaser_isac.MODULATIONS}")
+        if not self.sim_mode:
+            raise RuntimeError("ISAC runs in the simulator only until the hardware "
+                               "Tx path exists (docs/isac-plan.md, I4)")
+        if not synced or n <= phaser_isac.PREAMBLE_LEN:
+            raise RuntimeError(f"ISAC needs a chirp-synced burst of more than "
+                               f"{phaser_isac.PREAMBLE_LEN} chirps; this preset has {n}")
+        bits = phaser_isac.prbs9(phaser_isac.capacity(n, mod))
+        return {"mod": mod, "bits": bits,
+                "symbols": phaser_isac.burst_symbols(bits, n, mod)}
 
     def _sim_set_fmcw(self, enable):
         """Point the simulator at the FMCW scene, laid out by the plan."""
@@ -1275,11 +1311,73 @@ class PhaserHeadless:
                     chirp_bw=cfg["chirp_bw"],
                     signal_freq=cfg["signal_freq"],
                     output_freq=cfg["output_freq"],
+                    isac=self._sim_isac(),
                 )
             else:
-                self.sdr.set_fmcw_mode(False)
+                self.sdr.set_fmcw_mode(False, isac=None)
         except Exception as e:
             print(f"[FMCW] sim set_fmcw_mode failed: {e}")
+
+    def _sim_isac(self):
+        """SimSDR's ISAC setting: the symbols at a random Tx/TDD offset.
+
+        Random per enter, because on a kit nothing locks the cyclic Tx buffer
+        to the chirps; the frame has to find the offset, never assume it.
+        """
+        isac = getattr(self, "fmcw_isac", None)
+        if not isac:
+            return None
+        n = len(isac["symbols"])
+        pinned = getattr(self, "isac_sim_offset", None)    # the parity tests pin it
+        offset = int(np.random.default_rng().integers(n)) if pinned is None else int(pinned) % n
+        return {"symbols": isac["symbols"], "offset": offset}
+
+    def _isac_frame(self, data, cfg, plan, zero):
+        """Find the offset, decode, and return (stripped matrix, payload).
+
+        The comms path is one range bin across chirps: `isac_range` (m), or
+        by default the strongest bin, which on one kit is the Tx->Rx direct
+        path. The radar then gets the matrix with the symbols removed, before
+        MTI, which works across chirps and would otherwise see them.
+        """
+        isac = self.fmcw_isac
+        fs = float(plan["sample_rate"])
+        n_fast = data.shape[0]
+        spec = np.fft.fft(data * np.hanning(n_fast)[:, None], axis=0)
+        freqs = np.fft.fftfreq(n_fast, 1 / fs)
+        want = cfg.get("isac_range")
+        if want is None:
+            k = int(np.argmax(np.mean(np.abs(spec) ** 2, axis=1)))
+        else:
+            f = zero + phaser_radar_dsp.range_to_beat_freq(
+                float(want), cfg["chirp_bw"], plan["effective_ramp_time"])
+            k = int(np.argmin(np.abs(freqs - f)))
+        slow = spec[k]
+        offset, ratio = phaser_isac.find_offset(slow, isac["symbols"])
+        payload = {
+            "mod": isac["mod"],
+            "range": float(phaser_radar_dsp.beat_freq_to_range(
+                freqs[k] - zero, cfg["chirp_bw"], plan["effective_ramp_time"])),
+            "offset": offset,
+            "lock_ratio": float(min(ratio, 1e6)),
+            "bits_per_burst": int(len(isac["bits"])),
+            "rate_bps": float(len(isac["bits"]) / (len(isac["symbols"]) * plan["pri_ms"] / 1e3)),
+        }
+        try:
+            dec = phaser_isac.decode(slow, offset, isac["mod"], tx_bits=isac["bits"])
+        except ValueError as e:
+            payload["error"] = str(e)
+        else:
+            z = dec["z"][:: max(1, -(-len(dec["z"]) // ISAC_CONSTELLATION_POINTS))]
+            payload.update({
+                "ber": dec["ber"],
+                "bit_errors": int(round(dec["ber"] * len(isac["bits"]))),
+                "evm_db": dec["evm_db"],
+                "rotation": dec["rotation"],
+                "constellation": phaser_radar_dsp.rounded(
+                    np.column_stack([z.real, z.imag]), 3),
+            })
+        return phaser_isac.strip(data, isac["symbols"], offset), payload
 
     def start_fmcw_radar(self, params):
         """Switch to FMCW radar. `params` may name a `preset` (a lab).
@@ -1411,6 +1509,8 @@ class PhaserHeadless:
             data["scene"] = (cfg or {}).get("scene") or phaser_sim.FMCW_DEFAULT_SCENE
             data["scene_noise_levels"] = dict(phaser_sim.SCENE_NOISE_LEVELS)
             data["scene_noise"] = (cfg or {}).get("scene_noise") or phaser_sim.FMCW_DEFAULT_SCENE_NOISE
+            # ISAC is simulator-only until the kit's Tx path exists (I4).
+            data["isac_modes"] = ["off", *phaser_isac.MODULATIONS]
         if error:
             data["error"] = error
         return {"status": "ok", "data": data}
@@ -1623,6 +1723,8 @@ class PhaserHeadless:
         }
 
         if plan["synced"] and plan["num_chirps"] > 1:
+            if getattr(self, "fmcw_isac", None):
+                data, out["isac"] = self._isac_frame(data, cfg, plan, zero)
             matrix = phaser_radar_dsp.mti_filter(data, cfg.get("mti", "none"))
             rd = phaser_radar_dsp.range_doppler_map(
                 matrix, fs, cfg["chirp_bw"], ramp, plan["pri_ms"] / 1e3,

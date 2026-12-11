@@ -133,6 +133,21 @@ jobs:
           done
           echo "OK: both Pages builds run the in-browser simulator."
 
+      # ISAC (joint radar/comms, docs/isac-plan.md) is kept off the public
+      # demo. The radar UI and its simulator gate it on VITE_TRANSPORT, which
+      # Vite folds, so this build should carry no trace of it; one that does
+      # means a use slipped out from behind ISAC_BUILD.
+      - name: Verify ISAC is not in the public build
+        run: |
+          hits="$(grep -rliF isac frontend/dist-pages --exclude-dir=vendor || true)"
+          if [ -n "$hits" ]; then
+            echo "$hits" | while read -r f; do
+              echo "::error file=$f::ISAC code or markup in the Pages build; keep it behind ISAC_BUILD."
+            done
+            exit 1
+          fi
+          echo "OK: no ISAC in the public build."
+
       # The whole point of the deploy: prove the page actually simulates before
       # publishing it. A build that compiles but throws on load would otherwise
       # ship silently.

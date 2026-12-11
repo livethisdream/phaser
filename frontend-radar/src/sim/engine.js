@@ -26,12 +26,20 @@ import {
     synthesizeFmcwScene, sceneNoiseSigma,
 } from './scene.js';
 import { toBase64, writeNpz } from '../npz.js';
+import * as ISAC from './isac.js';
+
+// ISAC (docs/isac-plan.md) is kept off the GitHub Pages demo. Vite folds this
+// to false in the VITE_TRANSPORT=sim build, and every use below is behind it,
+// so that build leaves isac.js out (deploy-pages.yml checks). Under node
+// (the parity tests) import.meta.env is absent and it is on.
+const ISAC_BUILD = import.meta.env?.VITE_TRANSPORT !== 'sim';
 
 // Params that only change processing (next frame), and those written straight
 // to the hardware; anything else re-enters FMCW. phaser_headless's sets.
 const FMCW_LIVE_KEYS = new Set([
     'mti', 'fft_window', 'range_max', 'vel_max', 'zero_range_freq', 'peak_exclude', 'peak_min', 'peak_snr_db', 'clutter_margin_db', 'spectrogram_range',
     'cfar', 'cfar_guard', 'cfar_ref', 'cfar_bias_db', 'scene', 'scene_noise',
+    ...(ISAC_BUILD ? ['isac_range'] : []),
 ]);
 const FMCW_WRITE_KEYS = new Set(['taper', 'rx_gain', 'tx_gain']);
 
@@ -42,7 +50,8 @@ const CAPABILITY = Object.freeze({
 const roundHalfEvenNum = (x) => { const r = Math.round(x); return (Math.abs(x % 1) === 0.5 && r % 2 !== 0) ? r - 1 : r; };
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
-export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = null } = {}) {
+// `options` may also pin the ISAC offset (isacOffset), for the parity tests.
+export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = null, ...options } = {}) {
     // The live scenes' clock: seconds since the engine started, or a fixed
     // one for the parity tests (phaser_sim.SimSDR.scene_clock).
     const tStart = now();
@@ -62,6 +71,10 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
         sampleRate: 0,
         bufferSize: 0,
     };
+
+    // ISAC while FMCW runs: the burst payload and where its symbols sit
+    // against the chirps. Absent from the Pages build.
+    const isacState = ISAC_BUILD ? { payload: null, offset: 0, pinned: options.isacOffset ?? null } : null;
 
     function applyTaper(taper) {
         const gains = resolveTaper(taper);
@@ -116,6 +129,9 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
 
     function enterFmcw() {
         const { cfg, preset } = effectiveFmcwCfg();
+        // As phaser_headless._isac_for: refused before anything is set up.
+        // Not offered at all in the Pages build.
+        const isac = ISAC_BUILD ? ISAC.isacFor(cfg, true, Math.trunc(cfg.num_chirps)) : null;
         applyTaper(cfg.taper);
         applyBoresight();
         const plan = chirpPlan(cfg, RAMP_SYNCED, rampTimeUs(cfg), 0);
@@ -126,11 +142,29 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
         s.fmcwCfg = cfg;
         s.fmcwPlan = plan;
         s.fmcwPreset = preset;
+        if (ISAC_BUILD) {
+            isacState.payload = isac && isac.symbols.re.length !== plan.num_chirps
+                ? ISAC.isacFor(cfg, true, plan.num_chirps) : isac;
+            // phaser_headless._sim_isac: random per enter unless pinned (parity).
+            isacState.offset = isacState.payload
+                ? (isacState.pinned ?? Math.floor(Math.random() * plan.num_chirps)) % plan.num_chirps : 0;
+        }
     }
 
     function exitFmcw() {
         s.fmcwCfg = null;
         s.fmcwPlan = null;
+        if (ISAC_BUILD) isacState.payload = null;
+    }
+
+    // SimSDR._isac_slow: the symbol each received chirp carries. A long Save
+    // Capture burst has more chirps than the running plan; it gets symbols
+    // built for its own count, as the backend's re-entered mode does.
+    function chirpFactor(numChirps) {
+        if (!ISAC_BUILD || !isacState.payload) return null;
+        let sym = isacState.payload.symbols;
+        if (sym.re.length !== numChirps) sym = ISAC.isacFor(s.fmcwCfg, true, numChirps).symbols;
+        return ISAC.rxSymbols(sym, isacState.offset % numChirps);
     }
 
     function currentScene() {
@@ -167,6 +201,7 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
                     signal_freq: Number(cfg.signal_freq), output_freq: Number(cfg.output_freq),
                 },
                 plan, scene, noise: currentSceneNoise(), t0: t0 ?? sceneClock(), elements, phaseError,
+                chirpFactor: chirpFactor(plan.num_chirps),
             });
         }
         return synthesizeFmcw({
@@ -180,6 +215,7 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
                 output_freq: Number(cfg.output_freq),
             },
             plan, targets: FMCW_DEFAULT_TARGETS, elements, phaseError,
+            chirpFactor: chirpFactor(plan.num_chirps),
         });
     }
 
@@ -293,10 +329,17 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
         const cfg = s.fmcwCfg, plan = s.fmcwPlan;
         const t0 = now();
         const chans = synthesizeFmcwChannels();
-        const data = sliceChirps(finishCapture(chans, { noiseSigma: fmcwNoiseSigma(), gauss }), plan);
+        let data = sliceChirps(finishCapture(chans, { noiseSigma: fmcwNoiseSigma(), gauss }), plan);
         const t1 = now();
 
+        // As do_fmcw_radar_frame: decode, then the radar gets the symbols removed.
+        let isacOut = null;
+        if (ISAC_BUILD && isacState.payload && plan.synced && plan.num_chirps > 1) {
+            [data, isacOut] = ISAC.isacFrame(data, isacState.payload, cfg, plan,
+                cfg.zero_range_freq ?? cfg.signal_freq);
+        }
         const out = fmcwPayload(data, cfg, plan, s.fmcwPreset);
+        if (ISAC_BUILD && isacOut) out.isac = isacOut;
         out.capture_ms = t1 - t0;
         out.process_ms = now() - t1;
         return out;
@@ -371,6 +414,7 @@ export function createRadarEngine({ noiseSigma = NOISE_SIGMA, seed = 0, clock = 
             scene_noise_levels: { ...SCENE_NOISE_LEVELS },
             scene_noise: cfg?.scene_noise ?? FMCW_DEFAULT_SCENE_NOISE,
         };
+        if (ISAC_BUILD) data.isac_modes = ['off', ...ISAC.MODULATIONS];
         if (error) data.error = error;
         return { status: 'ok', data };
     }
