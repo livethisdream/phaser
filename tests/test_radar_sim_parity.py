@@ -65,6 +65,13 @@ CASES = [
     ("range_peak_min_far", "fmcw", {"preset": "range", "peak_min": 5.0}),
     ("range_cal_below_zero", "fmcw", {"preset": "range", "zero_range_freq": 107_000.0}),
     ("rd_cal_below_zero", "fmcw", {"zero_range_freq": 130_000.0}),
+    # ISAC (docs/isac-plan.md): the offset is pinned to ISAC_OFFSET on both
+    # sides; strongest bin (the 1 m corner), a chosen range, with MTI, and in
+    # a live scene where the 0 m leakage carries it.
+    ("isac_dbpsk", "fmcw", {"isac": "dbpsk"}),
+    ("isac_range_mti", "fmcw", {"isac": "dbpsk", "isac_range": 3.5, "mti": "2pulse"}),
+    ("isac_far", "fmcw", {"preset": "range_doppler_far", "isac": "dbpsk"}),
+    ("isac_off", "fmcw", {"isac": "off"}),
     ("cw_default", "cw", {}),
     ("cw_hann_rect_taper", "cw", {"fft_window": "hann", "taper": "rect", "vel_max": 10.0}),
     ("cw_capture", "cw",
@@ -72,6 +79,7 @@ CASES = [
     ("cw_carrier", "cw", {"signal_freq": 150_000, "output_freq": 10e9}),
 ]
 CASE_IDS = [c[0] for c in CASES]
+ISAC_OFFSET = 37
 
 # dB agreement, complex64 against float64 synthesis (see the docstring).
 DB_TOL = 0.02
@@ -108,6 +116,7 @@ def _python_frame(mode, params, clock=None):
         h.fmcw_cfg = None
         h.fmcw_plan = None
         h.cal_process = None
+        h.isac_sim_offset = ISAC_OFFSET
         if mode == "cw":
             assert h.start_cw_radar(dict(params))["status"] == "ok"
             return h.do_cw_radar_frame()
@@ -124,7 +133,7 @@ import { createRadarEngine } from '%(sim)s/engine.js';
 const cases = JSON.parse(process.argv[2]);
 const out = {};
 for (const [name, mode, params] of cases) {
-    const engine = createRadarEngine({ noiseSigma: 0 });
+    const engine = createRadarEngine({ noiseSigma: 0, isacOffset: %(isac_offset)d });
     const resp = engine.handle(mode === 'cw' ? 'start_cw_radar' : 'start_fmcw_radar', params);
     if (resp.status !== 'ok') throw new Error(name + ': ' + JSON.stringify(resp));
     out[name] = engine.frame().data;
@@ -139,7 +148,7 @@ def js_frames(tmp_path_factory):
         pytest.skip("node is not installed")
     sim_dir = (ROOT / "frontend-radar" / "src" / "sim").as_posix()
     driver = tmp_path_factory.mktemp("radar_parity") / "driver.mjs"
-    driver.write_text(_JS_DRIVER % {"sim": sim_dir})
+    driver.write_text(_JS_DRIVER % {"sim": sim_dir, "isac_offset": ISAC_OFFSET})
     proc = subprocess.run(
         [NODE, str(driver), json.dumps([list(c) for c in CASES])],
         capture_output=True, text=True, timeout=600,
@@ -162,6 +171,20 @@ def _close(name, key, py, js, tol):
         assert worst <= tol, f"{name}.{key}: off by {worst:g} (tolerance {tol:g})"
 
 
+def _isac_close(name, py, js):
+    """The ISAC block: discrete results exact, measurements close."""
+    assert set(js) == set(py), f"{name}.isac: keys JS {sorted(js)}, Python {sorted(py)}"
+    for key in ("mod", "offset", "bits_per_burst", "bit_errors", "ber"):
+        assert js[key] == py[key], f"{name}.isac.{key}: {js[key]!r} != {py[key]!r}"
+    assert py["offset"] == ISAC_OFFSET and py["ber"] == 0, f"{name}: {py}"
+    _close(name, "isac.range", py["range"], js["range"], AXIS_TOL)
+    _close(name, "isac.rate_bps", py["rate_bps"], js["rate_bps"], 1e-6 * py["rate_bps"])
+    _close(name, "isac.rotation", py["rotation"], js["rotation"], 1e-6)
+    _close(name, "isac.evm_db", py["evm_db"], js["evm_db"], DB_TOL)
+    _close(name, "isac.lock_ratio", py["lock_ratio"], js["lock_ratio"], 1e-6 * py["lock_ratio"])
+    _close(name, "isac.constellation", py["constellation"], js["constellation"], 2e-3)
+
+
 @pytest.mark.parametrize("name,mode,params", CASES, ids=CASE_IDS)
 def test_frame_matches_python(name, mode, params, js_frames):
     try:
@@ -181,7 +204,9 @@ def test_frame_matches_python(name, mode, params, js_frames):
         if key in ignore:
             continue
         other = js[key]
-        if key in ("map", "sg_map") and value is not None:
+        if key == "isac":
+            _isac_close(name, value, other)
+        elif key in ("map", "sg_map") and value is not None:
             assert (other["rows"], other["cols"]) == (value["rows"], value["cols"]), name
             _close(name, "map.db_max", value["db_max"], other["db_max"], DB_TOL)
             _close(name, "map.db_min", value["db_min"], other["db_min"], DB_TOL)
@@ -540,14 +565,22 @@ SCENE_CASES = [
     for preset in ("range_doppler", "range")
     for t in (0.8, 2.6)
 ]
+# ISAC in a live scene: the symbols ride the still template (leakage, clutter)
+# and every moving scatterer's chirps alike.
+SCENE_CASES = [c + ({},) for c in SCENE_CASES] + [
+    (f"isac_{scene}_t{t}_{noise}", scene, "range_doppler", t, noise, {"isac": "dbpsk"})
+    for scene in ("corners", "walker", "hand")
+    for t in (0.8,)
+    for noise in ("clean", "typical")
+]
 
 _JS_SCENE_DRIVER = """
 import { createRadarEngine } from '%(sim)s/engine.js';
 const cases = JSON.parse(process.argv[2]);
 const out = {};
-for (const [name, scene, preset, t, scene_noise] of cases) {
-    const engine = createRadarEngine({ noiseSigma: 0, clock: () => t });
-    const resp = engine.handle('start_fmcw_radar', { preset, scene, scene_noise });
+for (const [name, scene, preset, t, scene_noise, extra] of cases) {
+    const engine = createRadarEngine({ noiseSigma: 0, clock: () => t, isacOffset: %(isac_offset)d });
+    const resp = engine.handle('start_fmcw_radar', { preset, scene, scene_noise, ...extra });
     if (resp.status !== 'ok') throw new Error(name + ': ' + JSON.stringify(resp));
     out[name] = engine.frame().data;
 }
@@ -561,7 +594,7 @@ def js_scene_frames(tmp_path_factory):
         pytest.skip("node is not installed")
     sim_dir = (ROOT / "frontend-radar" / "src" / "sim").as_posix()
     driver = tmp_path_factory.mktemp("radar_scene_parity") / "driver.mjs"
-    driver.write_text(_JS_SCENE_DRIVER % {"sim": sim_dir})
+    driver.write_text(_JS_SCENE_DRIVER % {"sim": sim_dir, "isac_offset": ISAC_OFFSET})
     proc = subprocess.run([NODE, str(driver), json.dumps([list(c) for c in SCENE_CASES])],
                           capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
@@ -569,10 +602,14 @@ def js_scene_frames(tmp_path_factory):
     return json.loads(proc.stdout)
 
 
-@pytest.mark.parametrize("name,scene,preset,t,noise", SCENE_CASES, ids=[c[0] for c in SCENE_CASES])
-def test_scene_frame_matches_python(name, scene, preset, t, noise, js_scene_frames):
-    py = _python_frame("fmcw", {"preset": preset, "scene": scene, "scene_noise": noise}, clock=t)
+@pytest.mark.parametrize("name,scene,preset,t,noise,extra", SCENE_CASES, ids=[c[0] for c in SCENE_CASES])
+def test_scene_frame_matches_python(name, scene, preset, t, noise, extra, js_scene_frames):
+    py = _python_frame("fmcw", {"preset": preset, "scene": scene, "scene_noise": noise, **extra},
+                       clock=t)
     js = js_scene_frames[name]
+    assert ("isac" in js) == ("isac" in py) == ("isac" in extra), name
+    if "isac" in py:
+        _isac_close(name, py["isac"], js["isac"])
     # Corners hold still: with the noise off, the cells the moving-target peak
     # searches hold only rounding (~-300 dB), and which of two equal ones it
     # picks is not physics. Their map and stationary peak are still compared.

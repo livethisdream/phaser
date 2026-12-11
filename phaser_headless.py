@@ -1328,7 +1328,9 @@ class PhaserHeadless:
         if not isac:
             return None
         n = len(isac["symbols"])
-        return {"symbols": isac["symbols"], "offset": int(np.random.default_rng().integers(n))}
+        pinned = getattr(self, "isac_sim_offset", None)    # the parity tests pin it
+        offset = int(np.random.default_rng().integers(n)) if pinned is None else int(pinned) % n
+        return {"symbols": isac["symbols"], "offset": offset}
 
     def _isac_frame(self, data, cfg, plan, zero):
         """Find the offset, decode, and return (stripped matrix, payload).

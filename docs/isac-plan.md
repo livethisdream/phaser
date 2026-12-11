@@ -5,7 +5,9 @@ Status, 2026-12-08:
 - **I0 is done**: `phaser_isac.py`, `tests/test_isac_dsp.py`.
 - **I1 is done**: `SimSDR.set_isac()`, `tests/test_isac_sim.py`.
 - **I2 is done**: `phaser_headless.py` (`isac`, `isac_range`), `tests/test_isac_headless.py`.
-- I3 next; the hardware path (I4) gets its own detailed plan once I0–I3
+- **I3 is done**: `frontend-radar/src/sim/isac.js`, `frontend-radar/src/isac-panel.js`,
+  parity cases; kept out of the GitHub Pages build.
+- I4 (hardware) next; the hardware path (I4) gets its own detailed plan once I0–I3
   prove the math.
 
 ## Idea
@@ -105,6 +107,13 @@ offset is found and corrected.
   off. A knob without a case is untested on the JS side.
 - `frontend-radar/` panel: modulation select, constellation plot,
   EVM/BER/offset readouts. Plotly, vendored as today.
+- **As built:** the panel injects its own rows, Comms tab and styles, so
+  `index.html` and `style.css` carry none of it. `main.js` and the browser
+  engine use it only behind `ISAC_BUILD = import.meta.env?.VITE_TRANSPORT
+  !== 'sim'`, which Vite folds to `false` in the Pages build; Rollup then
+  drops `isac.js` and `isac-panel.js`. Under node (the parity tests) the
+  constant is true. `deploy-pages.yml` fails if "isac" appears anywhere in
+  `dist-pages/` outside the vendored Plotly.
 - **Not on the public website** (decided 2026-12-11). The Pages demo builds
   `frontend-radar/` too (`deploy-pages.yml`, as `radar/`), so the ISAC panel
   and its controls must stay out of the `VITE_TRANSPORT=sim` Pages build,
@@ -145,6 +154,13 @@ chirp's segment. Questions to answer on the bench:
   against the whole known burst and always locks, and on one kit the comms
   decoder reuses that offset. A separate receiver (out of scope) needs a
   longer preamble or a scrambled payload. Pinned as a strict xfail.
+
+## I3 findings
+
+- The preamble's sign anchor in `decode()` does not change DBPSK bits: each
+  bit compares two chirps, so a global sign cancels. It is kept for the
+  coherent modulations (QPSK) to come, and mutating it in the JS port
+  changes no test, correctly.
 
 ## Decisions
 

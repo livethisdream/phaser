@@ -98,7 +98,7 @@ export function synthesizeCw({ n, fs, signalFreq, outputFreq, targets, elements,
  * FMCW: one beat tone per target with slow-time Doppler phase, laid out in PRI
  * slots the way a chirp-synced capture arrives (plan.synced), else back to back.
  */
-export function synthesizeFmcw({ n, fs, fmcw, plan, targets, elements, phaseError }) {
+export function synthesizeFmcw({ n, fs, fmcw, plan, targets, elements, phaseError, chirpFactor = null }) {
     const chans = emptyChannels(n);
     const numChirps = Math.max(1, Math.trunc(fmcw.num_chirps));
     let slot, rampN;
@@ -128,6 +128,7 @@ export function synthesizeFmcw({ n, fs, fmcw, plan, targets, elements, phaseErro
                 const ph = 2 * Math.PI * f * (i / fs) + slowPhase;
                 wr[i] = Math.cos(ph); wi[i] = Math.sin(ph);
             }
+            if (chirpFactor) scaleChirp(wr, wi, len, chirpFactor.re[m], chirpFactor.im[m]);
             const wrS = len < rampN ? wr.subarray(0, len) : wr;
             const wiS = len < rampN ? wi.subarray(0, len) : wi;
             addScaled(chans[0], coef[0], wrS, wiS, offset);
@@ -135,6 +136,19 @@ export function synthesizeFmcw({ n, fs, fmcw, plan, targets, elements, phaseErro
         }
     }
     return chans;
+}
+
+/**
+ * Multiply one chirp's samples by a complex factor: SimSDR's per-chirp
+ * symbol (set_isac), which rides the Tx baseband onto every echo.
+ */
+function scaleChirp(wr, wi, len, fr, fi) {
+    if (fr === 1 && fi === 0) return;
+    for (let i = 0; i < len; i++) {
+        const a = wr[i], b = wi[i];
+        wr[i] = a * fr - b * fi;
+        wi[i] = a * fi + b * fr;
+    }
 }
 
 /** Scale, add noise and sum the two channels, as read_summed / capture_cw_frame do. */
@@ -257,7 +271,7 @@ function sceneTargets(name, fs, fc) {
  * A live scene, chirp by chirp at absolute time t0 + m PRI + t_fast:
  * phaser_sim._synthesize_fmcw_scene. Pre-AMP_SCALE units, like the others.
  */
-export function synthesizeFmcwScene({ n, fs, fmcw, plan, scene, noise, t0, elements, phaseError }) {
+export function synthesizeFmcwScene({ n, fs, fmcw, plan, scene, noise, t0, elements, phaseError, chirpFactor = null }) {
     const chans = emptyChannels(n);
     const numChirps = Math.max(1, Math.trunc(fmcw.num_chirps));
     let slot, rampN;
@@ -301,6 +315,7 @@ export function synthesizeFmcwScene({ n, fs, fmcw, plan, scene, noise, t0, eleme
                 const ph = 2 * Math.PI * (fIf + (2 * slope * r) / C) * tf - (4 * Math.PI * r * fc) / C + sc.phase0;
                 wr[i] = amp * Math.cos(ph); wi[i] = amp * Math.sin(ph);
             }
+            if (chirpFactor) scaleChirp(wr, wi, len, chirpFactor.re[m], chirpFactor.im[m]);
             const wrS = len < rampN ? wr.subarray(0, len) : wr;
             const wiS = len < rampN ? wi.subarray(0, len) : wi;
             addScaled(chans[0], coef[0], wrS, wiS, offset);
@@ -311,11 +326,12 @@ export function synthesizeFmcwScene({ n, fs, fmcw, plan, scene, noise, t0, eleme
         const offset = m * slot;
         if (offset >= n) break;
         const len = Math.min(rampN, n - offset);
+        const fr = chirpFactor ? chirpFactor.re[m] : 1, fi = chirpFactor ? chirpFactor.im[m] : 0;
         for (let c = 0; c < 2; c++) {
             const dst = chans[c], src = still[c];
             for (let k = 0; k < len; k++) {
-                dst.re[offset + k] += src.re[k];
-                dst.im[offset + k] += src.im[k];
+                dst.re[offset + k] += src.re[k] * fr - src.im[k] * fi;
+                dst.im[offset + k] += src.re[k] * fi + src.im[k] * fr;
             }
         }
     }

@@ -1,6 +1,12 @@
 import { createTransport, resolveTransportMode } from './transport.js';
 import { fromBase64, readNpz } from './npz.js';
 import { captureBytes, peakOffset } from './sim/dsp.js';
+import { initIsacPanel } from './isac-panel.js';
+
+// ISAC (joint radar/comms, docs/isac-plan.md) stays off the GitHub Pages demo:
+// Vite folds this to false in the VITE_TRANSPORT=sim build, which then drops
+// isac-panel.js and the browser simulator's ISAC (deploy-pages.yml checks).
+const ISAC_BUILD = import.meta.env?.VITE_TRANSPORT !== 'sim';
 
 /* --- State --- */
 const state = {
@@ -215,6 +221,14 @@ document.querySelectorAll('.accordion-header').forEach(header => {
         item.classList.toggle('active');
     });
 });
+
+/* --- ISAC: its rows and Comms tab, before the tabs are wired below --- */
+const isacPanel = ISAC_BUILD ? initIsacPanel({
+    layoutBase: getLayoutBase,
+    pushParams: (partial) => pushFmcwParams(partial),
+    isPlayback: () => Boolean(state.playback),
+}) : null;
+if (ISAC_BUILD) ALL_CHARTS.push(isacPanel.chartId);
 
 /* --- Tabs --- */
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -881,6 +895,7 @@ function pushSpectrogram(frame) {
 function renderFmcwFrame(frame) {
     const range = frame.range_axis;
     let trace;
+    if (ISAC_BUILD) isacPanel.onFrame(frame);
 
     if (frame.kind === 'range_doppler' && frame.map) {
         const z = decodeDbU8(frame.map);
@@ -1026,6 +1041,7 @@ function readFmcwParams() {
     // own frequency and gains unless they were edited; FFT Window is shared.
     Object.assign(params, hwParams());
     params.fft_window = document.getElementById('fft-window').value;
+    if (ISAC_BUILD) Object.assign(params, isacPanel.params());
     return params;
 }
 
@@ -1086,6 +1102,7 @@ async function refreshFmcwState() {
                     : (FMCW_UI_DEFAULT_SCENE_NOISE in levels ? FMCW_UI_DEFAULT_SCENE_NOISE : d.scene_noise);
             }
         }
+        if (ISAC_BUILD) isacPanel.onState(d);
         const sel = fmcwEl('fmcw-preset');
         if (sel && Array.isArray(d.presets) && sel.options.length !== d.presets.length) {
             const keep = sel.value || d.preset;
@@ -1174,6 +1191,7 @@ function updateFmcwControlGating() {
     const presetRow = fmcwEl('fmcw-preset')?.closest('.set-row');
     gateRow(presetRow, Boolean(state.playback), 'Playback: the recording sets the waveform.');
     gateRow(fmcwEl('fmcw-scene-row'), Boolean(state.playback), 'Playback: the recording is the scene.');
+    if (ISAC_BUILD) isacPanel.gate();
     const staticScene = fmcwEl('fmcw-scene')?.value === 'static';
     gateRow(fmcwEl('fmcw-scene-noise-row'), Boolean(state.playback) || staticScene,
             state.playback ? 'Playback: the recording has its own noise.'
