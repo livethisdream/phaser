@@ -233,7 +233,7 @@ def test_no_contexts_never_raises():
 def test_sim_is_always_available():
     r = fm.probe_fmcw(ADI_OLD, None, None, sim=True)
     assert r == {"available": True, "ramp": fm.RAMP_SYNCED, "source": "sim",
-                 "reason": "", "checks": []}
+                 "reason": "", "checks": [], "isac": True, "isac_reason": ""}
 
 
 # --- backend wiring ----------------------------------------------------------

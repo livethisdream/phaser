@@ -1238,7 +1238,10 @@ class PhaserHeadless:
         self.fmcw_cfg, self.fmcw_plan = phaser_fmcw_radar.enter_fmcw_mode(
             self.sdr, cfg, self.fmcw_saved, self.fmcw_hw,
             array=self.array, ramp_mode=ramp_mode,
-            phase_cal=getattr(self, "phase_cal", None))
+            phase_cal=getattr(self, "phase_cal", None),
+            # The simulator models ISAC itself (SimSDR.set_isac); a kit
+            # needs the symbols in its Tx buffer.
+            isac=None if self.sim_mode else isac)
         self.fmcw_preset = preset
         if isac and len(isac["symbols"]) != int(self.fmcw_plan["num_chirps"]):
             isac = self._isac_for(cfg, synced, int(self.fmcw_plan["num_chirps"]))
@@ -1275,8 +1278,9 @@ class PhaserHeadless:
     def _isac_for(self, cfg, synced, n):
         """The burst's ISAC payload for this config, or None when it is off.
 
-        Simulator only until docs/isac-plan.md I4: on a kit the Tx buffer is
-        still the one-tone loop, and claiming ISAC there would decode noise.
+        On a kit, only where the FMCW probe reports ISAC (bench-verified,
+        docs/isac-i4-plan.md); elsewhere the Tx buffer would be the one-tone
+        loop, and claiming ISAC there would decode noise.
         A long-burst capture re-enters with more chirps; the symbols are
         rebuilt for its count, so they always match the burst.
         """
@@ -1286,9 +1290,12 @@ class PhaserHeadless:
         if mod not in phaser_isac.MODULATIONS:
             raise RuntimeError(f"unknown ISAC modulation {mod!r}; expected off or "
                                f"one of {phaser_isac.MODULATIONS}")
-        if not self.sim_mode:
-            raise RuntimeError("ISAC runs in the simulator only until the hardware "
-                               "Tx path exists (docs/isac-plan.md, I4)")
+        cap = getattr(self, "fmcw_capability", None) or {}
+        if not self.sim_mode and not cap.get("isac"):
+            # On a kit only once tools/isac_probe.py has passed there
+            # (phaser_fmcw_radar.isac_capability, docs/isac-i4-plan.md).
+            raise RuntimeError(cap.get("isac_reason")
+                               or "ISAC is not available on this kit")
         if not synced or n <= phaser_isac.PREAMBLE_LEN:
             raise RuntimeError(f"ISAC needs a chirp-synced burst of more than "
                                f"{phaser_isac.PREAMBLE_LEN} chirps; this preset has {n}")
@@ -1509,7 +1516,9 @@ class PhaserHeadless:
             data["scene"] = (cfg or {}).get("scene") or phaser_sim.FMCW_DEFAULT_SCENE
             data["scene_noise_levels"] = dict(phaser_sim.SCENE_NOISE_LEVELS)
             data["scene_noise"] = (cfg or {}).get("scene_noise") or phaser_sim.FMCW_DEFAULT_SCENE_NOISE
-            # ISAC is simulator-only until the kit's Tx path exists (I4).
+        cap = getattr(self, "fmcw_capability", None) or {}
+        if self.sim_mode or cap.get("isac"):
+            # On a kit, only once the bench probe has passed there (I4).
             data["isac_modes"] = ["off", *phaser_isac.MODULATIONS]
         if error:
             data["error"] = error
@@ -1525,6 +1534,15 @@ class PhaserHeadless:
         """
         saved = dict(getattr(self, "fmcw_params", None) or {})
         preset = getattr(self, "fmcw_preset", None)
+        limit = phaser_fmcw_radar.ISAC_TX_MAX_SAMPLES
+        plan = getattr(self, "fmcw_plan", None) or {}
+        if (getattr(self, "fmcw_isac", None) and not self.sim_mode and limit is not None
+                and int(chirps) * int(plan.get("frame_samples", 0)) > limit):
+            # Refused before the mode is touched, not truncated.
+            raise RuntimeError(
+                f"an ISAC burst of {int(chirps)} chirps needs a "
+                f"{int(chirps) * int(plan['frame_samples'])}-sample Tx buffer; this kit "
+                f"takes {limit}. Turn ISAC off or save a shorter capture")
         try:
             self.fmcw_params = {**saved, "num_chirps": int(chirps)}
             if preset:

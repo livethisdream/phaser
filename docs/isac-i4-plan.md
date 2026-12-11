@@ -1,9 +1,19 @@
 # ISAC I4 — the hardware Tx path
 
-Status, 2026-12-11: **planned, not implemented.** I0–I3 (docs/isac-plan.md)
-run ISAC end to end in both simulators; on a kit `isac` is refused before any
-hardware is touched. I4 makes a kit transmit the symbols. It starts with
-bench measurements, because the code depends on what they find.
+Status, 2026-12-11: **kit-free half done, bench not yet run.** I0–I3
+(docs/isac-plan.md) run ISAC end to end in both simulators. I4 makes a kit
+transmit the symbols. It starts with bench measurements, because the code
+depends on what they find.
+
+- I4.0 probe: `tools/isac_probe.py`, tested against fake kits for every
+  branch in `tests/test_isac_probe.py`. Not yet run on a kit.
+- I4.1 shared code: done and stub-tested (`tests/test_isac_hw.py`).
+  `phaser_isac.tx_burst_buffer`, `chirp_plan(isac=True)` with
+  `isac_guard_ms`, `enter_fmcw_mode(isac=...)`, `isac_capability` in
+  `probe_fmcw`, and the long-burst refusal. Kits stay gated: ISAC is offered
+  only once `phaser_fmcw_radar.ISAC_HW_BRANCH` and `ISAC_TX_MAX_SAMPLES` are
+  filled in from the probe's findings.
+- Branches A–D: waiting on the bench.
 
 ## Where things stand on a kit
 
@@ -48,7 +58,7 @@ checks. `tx_gain` as the preset sets it.
 
 | Exp | Tx buffer | Measured on the direct-path bin | Answers |
 |-----|-----------|---------------------------------|---------|
-| E1 | `L = N*P`, segment k = tone × exp(j·90°·k) | per-chirp phase (which segment each chirp got), over 50 bursts | Q1, Q2 (whole-segment part) |
+| E1 | `L = N*P`, segment k = tone × q_k, q a seeded random QPSK sequence (90°·k would name a segment only mod 4) | per-chirp phase (which segment each chirp got), over 50 bursts | Q1, Q2 (whole-segment part) |
 | E2 | same | phase *within* each chirp: the sample where any step falls, per chirp, per burst | Q2 (inside-chirp), Q3 (drift across the burst) |
 | E3 | tone loops of growing L, up to the largest preset ×2 | `tx()` success, load time, Tx underflow messages in `dmesg` | Q4 |
 | E4 | segments whose change sits only in the guard time, vs. inside the settle window | phase error in the first good samples | Q5 |

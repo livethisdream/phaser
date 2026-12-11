@@ -17,7 +17,7 @@ process_cw_frame, DEFAULTS` keeps working for anything that already does it.
 
 import base64
 from fractions import Fraction
-from math import lcm
+from math import gcd, lcm
 
 import numpy as np
 
@@ -1236,7 +1236,40 @@ def ramp_registers(cfg, ramp_mode):
     ]
 
 
-def chirp_plan(cfg, ramp_mode, actual_ramp_us, on_ms=0.0):
+# How far chirp_plan(isac=True) may lengthen pri_guard_ms to make the PRI a
+# whole number of samples and of tone cycles. Past this it refuses instead.
+ISAC_GUARD_NUDGE_MAX_MS = 1.0
+
+
+def isac_guard_ms(fs, tone_freq, ramp_us, guard_ms):
+    """The smallest guard >= guard_ms giving a PRI that is a whole number of
+    samples at fs AND of tone_freq cycles: what an ISAC Tx buffer needs for
+    its segments to line up with chirps (docs/isac-i4-plan.md, I4.1).
+
+    Returns the guard in ms. Raises ValueError when that needs more than
+    ISAC_GUARD_NUDGE_MAX_MS of extra guard.
+    """
+    def frac(x):
+        return Fraction(float(x)).limit_denominator(10 ** 9)
+    t_sample = 1 / frac(fs)
+    t_tone = 1 / frac(tone_freq)
+    # lcm of two rationals: lcm of numerators over gcd of denominators.
+    step = Fraction(lcm(t_sample.numerator, t_tone.numerator),
+                    gcd(t_sample.denominator, t_tone.denominator))
+    ramp = frac(ramp_us) / 10 ** 6
+    pri = ramp + frac(guard_ms) / 1000
+    k = -(-pri // step)  # ceil
+    guard_new = (k * step - ramp) * 1000
+    extra = float(guard_new) - float(guard_ms)
+    if extra > ISAC_GUARD_NUDGE_MAX_MS + 1e-12:
+        raise ValueError(
+            f"ISAC needs a PRI of whole samples and whole {float(tone_freq):g} Hz cycles; "
+            f"the nearest is {extra:.3g} ms more guard, over the "
+            f"{ISAC_GUARD_NUDGE_MAX_MS:g} ms allowed")
+    return float(guard_new)
+
+
+def chirp_plan(cfg, ramp_mode, actual_ramp_us, on_ms=0.0, isac=False):
     """Where the chirps are, given the ramp the ADF4159 actually runs.
 
     `actual_ramp_us` is freq_dev_time read back after the write: the chip
@@ -1255,8 +1288,15 @@ def chirp_plan(cfg, ramp_mode, actual_ramp_us, on_ms=0.0):
 
     For the free-running ramp nothing is triggered and nothing sliced: the
     buffer is `fft_size` samples of whatever the triangle is doing.
+
+    `isac`: the burst carries one symbol per chirp from an N*P-sample Tx
+    buffer, so P (frame_samples) must be the PRI exactly and hold whole tone
+    cycles. pri_guard_ms is lengthened as little as isac_guard_ms allows, and
+    the plan says so (`isac_guard_nudged_ms`); the free-running ramp refuses.
     """
     _check_ramp_mode(ramp_mode)
+    if isac and ramp_mode != RAMP_SYNCED:
+        raise ValueError("ISAC needs the synced ramp")
     fs = float(cfg["sample_rate"])
     ramp_us = float(actual_ramp_us)
     if fs <= 0:
@@ -1293,10 +1333,15 @@ def chirp_plan(cfg, ramp_mode, actual_ramp_us, on_ms=0.0):
     guard_ms = float(cfg["pri_guard_ms"])
     if guard_ms < 0:
         raise ValueError("pri_guard_ms cannot be negative")
+    nudged = 0.0
+    if isac:
+        new = isac_guard_ms(fs, cfg["signal_freq"], ramp_us, guard_ms)
+        nudged, guard_ms = new - guard_ms, new
 
     pri_ms = ramp_us / 1e3 + guard_ms
     pri_s = pri_ms / 1e3
-    frame_samples = int(pri_s * fs)
+    # round, not int, under ISAC: P is exact there, and int() of 999.9999999 is 999.
+    frame_samples = int(round(pri_s * fs)) if isac else int(pri_s * fs)
     begin_offset_time = RAMP_SETTLE_FRACTION * ramp_s
     good_ramp_samples = int((ramp_s - begin_offset_time) * fs)
     start_offset_samples = int((float(on_ms) / 1e3 + begin_offset_time) * fs)
@@ -1331,6 +1376,9 @@ def chirp_plan(cfg, ramp_mode, actual_ramp_us, on_ms=0.0):
         "tone_cycles_per_pri": cycles,
         "chirp_phase_step_deg": step_deg,
     })
+    if isac:
+        plan["isac_guard_nudged_ms"] = nudged
+        plan["isac_tx_samples"] = num_chirps * frame_samples
     return plan
 
 
